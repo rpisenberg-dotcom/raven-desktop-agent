@@ -82,6 +82,8 @@ sealed class TrayApp : ApplicationContext
         _pauseItem.CheckedChanged += (_, _) => SetPrivate(_pauseItem.Checked);
         Startup.RegisterLinkHandler();
         _startupItem.Checked = Startup.IsEnabled();
+        // "Start with Windows" follows the copy that's running, so an old copy elsewhere doesn't start next time
+        if (_startupItem.Checked) Startup.Set(true);
         _startupItem.CheckedChanged += (_, _) => Startup.Set(_startupItem.Checked);
 
         var menu = new ContextMenuStrip();
