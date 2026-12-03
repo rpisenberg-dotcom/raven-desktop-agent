@@ -72,7 +72,7 @@ sealed class TrayApp : ApplicationContext
     {
         _cfg = AgentConfig.Load();
         Log.Cleanup();
-        Log.Info($"Agent {Version} starting on {_cfg.DeviceId}");
+        Log.Info($"Agent {Version} starting on {_cfg.DeviceId} from {Environment.ProcessPath}");
         _queue = new UploadQueue(Path.Combine(AgentConfig.DataFolder, "queue.json"));
         _screen = new ScreenContext(_clients);
         _sampler = new ActivitySampler(_cfg, _queue, _clients, _screen, new OutlookContext(_clients));
@@ -157,6 +157,10 @@ sealed class TrayApp : ApplicationContext
         _outlookTimer.Start();
         _recTimer.Tick += (_, _) => RecordingTick();
         _recTimer.Start();
+        // Recordings interrupted by a restart (or not finished being written up) are finished a few minutes after start
+        _ = Task.Run(async () => { await Task.Delay(TimeSpan.FromMinutes(2)); await ResumeUnfinishedAsync(); });
+        // Tell Raven when a newer agent is out (an old copy can end up running from another folder)
+        _ = Task.Run(async () => { await Task.Delay(TimeSpan.FromSeconds(40)); await CheckForUpdateAsync(); });
         // The free recording tools (about 400 MB) download once, a few minutes after start
         if (_cfg.OfferRecording && !MeetingTools.Ready)
             _ = Task.Run(async () => { await Task.Delay(TimeSpan.FromMinutes(3)); await MeetingTools.EnsureAsync(); });
@@ -183,7 +187,7 @@ sealed class TrayApp : ApplicationContext
     {
         try
         {
-            if (_rec != null) { _recBar?.Tick(_rec.Elapsed); FollowScreenShare(); WarnIfCaptionsOff(); }
+            if (_rec != null) { _recBar?.Tick(_rec.Elapsed); FollowScreenShare(); WarnIfCaptionsOff(); RestartStalledVideo(); }
             var meetingOpen = DateTime.UtcNow - _captions.LastMeetingWindowUtc < TimeSpan.FromSeconds(40);
             var call = _cfg.PrivateMode ? null : CallDetector.ActiveCall() ?? (meetingOpen ? "Teams" : null);
             if (meetingOpen && !_loggedMic)
@@ -307,17 +311,126 @@ sealed class TrayApp : ApplicationContext
         _tray.Text = "Raven";
         RecordingTick();
         var result = await Task.Run(rec.Stop);
-        _tray.ShowBalloonTip(6000, "Raven", "Recording saved. Raven is writing up the transcript (a few minutes, in the background).", ToolTipIcon.Info);
+        _tray.ShowBalloonTip(6000, "Raven", "Recording saved. Raven is writing up the transcript in the background (keep Raven running; if it's closed, she finishes next time).", ToolTipIcon.Info);
         var captions = _captions.Snapshot(result.StartedUtc);
-        void Status(string s) => OnUi(() => { _recStatusItem.Text = s; _recStatusItem.Visible = true; });
-        var record = await Task.Run(() => MeetingTranscriber.ProcessAsync(result, captions, _cfg.MyName, Status));
-        if (record == null)
+        try { File.WriteAllText(Path.Combine(result.Folder, "captions.json"), System.Text.Json.JsonSerializer.Serialize(captions)); } catch { }
+        await FinishRecordingAsync(result, captions);
+    }
+
+    int _processing;
+
+    /// <summary>Writes up a stopped recording and sends the transcript to Clerical Guru.</summary>
+    async Task FinishRecordingAsync(MeetingRecorder.Result result, List<CaptionReader.Line> captions)
+    {
+        Interlocked.Increment(ref _processing);
+        try
         {
-            _tray.ShowBalloonTip(8000, "Raven", $"The recording is saved in {result.Folder}, but Raven couldn't write up the transcript. See the log.", ToolTipIcon.Warning);
-            return;
+            void Status(string s) => OnUi(() => { _recStatusItem.Text = s; _recStatusItem.Visible = true; });
+            var record = await Task.Run(() => MeetingTranscriber.ProcessAsync(result, captions, _cfg.MyName, Status));
+            if (record == null)
+            {
+                _tray.ShowBalloonTip(8000, "Raven", $"The recording of \"{result.Title}\" is saved, but Raven couldn't write up the transcript. See the log.", ToolTipIcon.Warning);
+                return;
+            }
+            SavePendingRecording(record);
+            await SendPendingRecordingsAsync();
         }
-        SavePendingRecording(record);
-        await SendPendingRecordingsAsync();
+        finally { Interlocked.Decrement(ref _processing); }
+    }
+
+    /// <summary>
+    /// Finishes recordings that were interrupted (Raven closed or the computer restarted during a meeting or while the
+    /// transcript was being written): the ones on this computer, and older ones left in the recordings folder.
+    /// </summary>
+    async Task ResumeUnfinishedAsync()
+    {
+        try
+        {
+            var found = new List<(MeetingRecorder.Result r, List<CaptionReader.Line> caps)>();
+            if (Directory.Exists(MeetingRecorder.WorkRoot))
+                foreach (var dir in Directory.GetDirectories(MeetingRecorder.WorkRoot))
+                {
+                    var file = Path.Combine(dir, "session.json");
+                    if (!File.Exists(file) || (_rec != null && dir == _rec.Folder)) continue;
+                    // a recording that keeps failing is left alone after 3 tries (its files stay where they are)
+                    var tries = Path.Combine(dir, "tries.txt");
+                    var n = File.Exists(tries) && int.TryParse(File.ReadAllText(tries), out var t) ? t : 0;
+                    if (n >= 3) continue;
+                    File.WriteAllText(tries, (n + 1).ToString());
+                    var s = System.Text.Json.JsonSerializer.Deserialize<MeetingRecorder.Session>(File.ReadAllText(file));
+                    if (s == null) continue;
+                    var me = Path.Combine(dir, "me.wav"); var others = Path.Combine(dir, "others.wav");
+                    var length = new[] { me, others }.Where(File.Exists).Select(MeetingTranscriber.WavLength).DefaultIfEmpty(TimeSpan.Zero).Max();
+                    var parts = s.Parts.ToList();
+                    if (s.Current != null) parts.Add(s.Current with { End = Math.Max(s.Current.Start + 1, length.TotalSeconds) });
+                    var caps = new List<CaptionReader.Line>();
+                    try { caps = System.Text.Json.JsonSerializer.Deserialize<List<CaptionReader.Line>>(File.ReadAllText(Path.Combine(dir, "captions.json"))) ?? caps; } catch { }
+                    found.Add((new MeetingRecorder.Result(dir, s.Title, s.App, s.StartedUtc, s.EndedUtc ?? s.StartedUtc.Add(length), parts,
+                        File.Exists(me) ? me : null, File.Exists(others) ? others : null, s.Destination), caps));
+                }
+            // Recordings from before 0.9.4 that were never written up: sound files but no transcript
+            if (Directory.Exists(_cfg.RecordingsFolder))
+                foreach (var dir in Directory.GetDirectories(_cfg.RecordingsFolder))
+                {
+                    var me = Path.Combine(dir, "me.wav"); var others = Path.Combine(dir, "others.wav");
+                    if (File.Exists(Path.Combine(dir, "Transcript.txt")) || (!File.Exists(me) && !File.Exists(others))) continue;
+                    if (DateTime.Now - Directory.GetLastWriteTime(dir) > TimeSpan.FromDays(30)) continue;
+                    var name = Path.GetFileName(dir);
+                    var m = System.Text.RegularExpressions.Regex.Match(name, @"^(\d{4}-\d{2}-\d{2} \d{4}) (.+)$");
+                    if (!m.Success || !DateTime.TryParseExact(m.Groups[1].Value, "yyyy-MM-dd HHmm", null, System.Globalization.DateTimeStyles.AssumeLocal, out var start)) continue;
+                    var length = new[] { me, others }.Where(File.Exists).Select(MeetingTranscriber.WavLength).DefaultIfEmpty(TimeSpan.Zero).Max();
+                    // its video parts can't be lined up with the sound any more: the sound and transcript are recovered
+                    found.Add((new MeetingRecorder.Result(dir, m.Groups[2].Value, "Teams", start.ToUniversalTime(), start.ToUniversalTime().Add(length), new(),
+                        File.Exists(me) ? me : null, File.Exists(others) ? others : null, dir), new()));
+                }
+            foreach (var (r, caps) in found)
+            {
+                Log.Info($"Finishing an interrupted recording: {r.Title} ({r.StartedUtc.ToLocalTime():g})");
+                OnUi(() => _tray.ShowBalloonTip(6000, "Raven", $"Finishing the recording of \"{r.Title}\" from {r.StartedUtc.ToLocalTime():MMM d}: the transcript comes in a few minutes.", ToolTipIcon.Info));
+                await FinishRecordingAsync(r, caps);
+            }
+        }
+        catch (Exception ex) { Log.Error("Finishing interrupted recordings", ex); }
+    }
+
+    /// <summary>The video stopped growing for a minute: start it again (a new part of the same recording).</summary>
+    void RestartStalledVideo()
+    {
+        var rec = _rec;
+        if (rec == null || DateTime.UtcNow < _switchingUntil || !rec.VideoStalled()) return;
+        Log.Info($"The video ({rec.Video.Label}) stopped recording: restarting it");
+        SwitchVideoTo(rec, rec.Video);
+    }
+
+    string? _updateTag;
+
+    /// <summary>Compares this agent with the newest release; a balloon and a menu item offer the download.</summary>
+    async Task CheckForUpdateAsync()
+    {
+        try
+        {
+            using var http = new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(20) };
+            http.DefaultRequestHeaders.UserAgent.ParseAdd("RavenAgent");
+            var json = await http.GetStringAsync("https://api.github.com/repos/rpisenberg-dotcom/raven-desktop-agent/releases/latest");
+            var tag = System.Text.Json.JsonDocument.Parse(json).RootElement.GetProperty("tag_name").GetString()?.TrimStart('v');
+            if (tag == null || !System.Version.TryParse(tag, out var latest) || !System.Version.TryParse(Version, out var mine) || latest <= mine) return;
+            _updateTag = tag;
+            Log.Info($"A newer agent is available: {tag} (this is {Version})");
+            OnUi(() =>
+            {
+                var item = new ToolStripMenuItem($"Download the update (v{tag})", null, (_, _) => OpenUrl(UpdateUrl)) { Font = new Font(_tray.ContextMenuStrip!.Font, FontStyle.Bold) };
+                _tray.ContextMenuStrip!.Items.Insert(1, item);
+                _tray.ShowBalloonTip(10000, "Raven", $"A newer Raven agent (v{tag}) is available; this one is v{Version}. Right-click the Raven icon → Download the update.", ToolTipIcon.Info);
+            });
+        }
+        catch (Exception ex) { Log.Info($"Update check skipped: {ex.Message}"); }
+    }
+
+    const string UpdateUrl = "https://github.com/rpisenberg-dotcom/raven-desktop-agent/releases/latest/download/RavenAgent.exe";
+
+    static void OpenUrl(string url)
+    {
+        try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(url) { UseShellExecute = true }); } catch (Exception ex) { Log.Error("Opening a link", ex); }
     }
 
     /// <summary>
@@ -958,6 +1071,8 @@ sealed class TrayApp : ApplicationContext
             try { _rec.Stop(); } catch (Exception ex) { Log.Error("Stopping the recording", ex); }
             _rec = null;
         }
+        if (_processing > 0 && MessageBox.Show("Raven is still writing up a meeting transcript. Exit anyway?\n\n(Nothing is lost: she finishes it the next time Raven starts.)",
+                "Raven", MessageBoxButtons.YesNo, MessageBoxIcon.Information) != DialogResult.Yes) return;
         _recTimer.Stop();
         Log.Info("Agent exiting");
         _sampleTimer.Stop();

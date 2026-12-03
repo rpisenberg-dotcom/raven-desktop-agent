@@ -18,8 +18,29 @@ sealed class MeetingRecorder
 {
     public sealed record VideoSource(string Kind, IntPtr Handle, string Label); // Kind: window | screen | none
     public sealed record Part(string File, double Start, double End, string Label);
+    /// <summary>Folder: where the recording was made (inputs). Destination: where the finished video and transcript go.</summary>
     public sealed record Result(string Folder, string Title, string App, DateTime StartedUtc, DateTime EndedUtc,
-        List<Part> Parts, string? MinePath, string? TheirsPath);
+        List<Part> Parts, string? MinePath, string? TheirsPath, string? Destination = null);
+
+    /// <summary>Saved next to the recording while it runs, so a meeting interrupted by a restart can still be finished.</summary>
+    public sealed class Session
+    {
+        public string Title { get; set; } = "";
+        public string App { get; set; } = "";
+        public DateTime StartedUtc { get; set; }
+        public DateTime? EndedUtc { get; set; }
+        public string Destination { get; set; } = "";
+        public List<Part> Parts { get; set; } = new();
+        public Part? Current { get; set; }
+        public bool Stopped { get; set; }
+    }
+
+    /// <summary>Recordings are made on this computer's own drive (a network or cloud drive can stall while writing),
+    /// then the finished files are moved to Raven's chosen folder.</summary>
+    public static string WorkRoot => Path.Combine(AgentConfig.DataFolder, "recordings");
+    public string Destination { get; }
+    long _lastVideoSize = -1;
+    DateTime _lastVideoGrowth = DateTime.UtcNow;
 
     public string Folder { get; }
     public string Title { get; }
@@ -35,19 +56,20 @@ sealed class MeetingRecorder
     Process? _ffmpeg;
     (string file, double start, string label)? _part;
 
-    MeetingRecorder(string folder, string title, string app)
+    MeetingRecorder(string folder, string title, string app, string destination)
     {
-        Folder = folder; Title = title; App = app;
+        Folder = folder; Title = title; App = app; Destination = destination;
         Directory.CreateDirectory(folder);
+        SaveSession();
         _theirs = AudioTrack.Open(Path.Combine(folder, "others.wav"), _clock, loopback: true);
         _mine = AudioTrack.Open(Path.Combine(folder, "me.wav"), _clock, loopback: false);
     }
 
     public static MeetingRecorder Start(string root, string title, string app, VideoSource video)
     {
-        var folder = Path.Combine(root, $"{DateTime.Now:yyyy-MM-dd HHmm} {SafeName(title)}");
-        var r = new MeetingRecorder(folder, title, app);
-        Log.Info($"Recording '{title}' ({app}) to {folder}");
+        var name = $"{DateTime.Now:yyyy-MM-dd HHmm} {SafeName(title)}";
+        var r = new MeetingRecorder(Path.Combine(WorkRoot, name), title, app, Path.Combine(root, name));
+        Log.Info($"Recording '{title}' ({app}) on this computer; finished files go to {r.Destination}");
         _ = Task.Run(() => r.SwitchVideo(video));
         return r;
     }
@@ -90,6 +112,9 @@ sealed class MeetingRecorder
                     if (p.WaitForExit(4000)) { Log.Info($"Video ({v.Label}) didn't start{(download ? "" : " (2nd try)")}: {errors}"); continue; }
                     _ffmpeg = p;
                     _part = (file, start, v.Label);
+                    _lastVideoSize = -1;
+                    _lastVideoGrowth = DateTime.UtcNow;
+                    SaveSession();
                     Log.Info($"Recording video: {v.Label}");
                     return;
                 }
@@ -104,11 +129,42 @@ sealed class MeetingRecorder
         var p = _ffmpeg;
         if (p == null || _part == null) return;
         try { p.StandardInput.Write("q"); p.StandardInput.Flush(); } catch { }
-        if (!p.WaitForExit(10_000)) try { p.Kill(); } catch { }
+        if (!p.WaitForExit(10_000)) { Log.Info("The video recorder didn't stop by itself; closing it"); try { p.Kill(); } catch { } }
         var (file, start, label) = _part.Value;
         if (File.Exists(file) && new FileInfo(file).Length > 0) _parts.Add(new Part(file, start, _clock.Elapsed.TotalSeconds, label));
         _ffmpeg = null;
         _part = null;
+        SaveSession();
+    }
+
+    /// <summary>
+    /// True when the video file hasn't grown for a minute while recording (the capture stopped delivering pictures or
+    /// writing stalled). The caller then restarts the video, which starts a new part.
+    /// </summary>
+    public bool VideoStalled()
+    {
+        var part = _part;
+        if (_ffmpeg == null || part == null) return false;
+        long size;
+        try { size = File.Exists(part.Value.file) ? new FileInfo(part.Value.file).Length : 0; } catch { return false; }
+        if (size != _lastVideoSize) { _lastVideoSize = size; _lastVideoGrowth = DateTime.UtcNow; return false; }
+        if (_ffmpeg.HasExited) return true;
+        return DateTime.UtcNow - _lastVideoGrowth > TimeSpan.FromSeconds(60);
+    }
+
+    void SaveSession(bool stopped = false)
+    {
+        try
+        {
+            var s = new Session
+            {
+                Title = Title, App = App, StartedUtc = StartedUtc, Destination = Destination, Parts = _parts.ToList(), Stopped = stopped,
+                EndedUtc = stopped ? DateTime.UtcNow : null,
+                Current = _part is { } c ? new Part(c.file, c.start, _clock.Elapsed.TotalSeconds, c.label) : null,
+            };
+            File.WriteAllText(Path.Combine(Folder, "session.json"), System.Text.Json.JsonSerializer.Serialize(s));
+        }
+        catch (Exception ex) { Log.Error("Saving the recording's details", ex); }
     }
 
     public Result Stop()
@@ -117,9 +173,10 @@ sealed class MeetingRecorder
         _mine?.Stop();
         _theirs?.Stop();
         _clock.Stop();
+        SaveSession(stopped: true);
         Log.Info($"Recording stopped after {_clock.Elapsed:hh\\:mm\\:ss}: {_parts.Count} video part(s)");
         return new Result(Folder, Title, App, StartedUtc, DateTime.UtcNow, _parts.ToList(),
-            _mine != null ? Path.Combine(Folder, "me.wav") : null, _theirs != null ? Path.Combine(Folder, "others.wav") : null);
+            _mine != null ? Path.Combine(Folder, "me.wav") : null, _theirs != null ? Path.Combine(Folder, "others.wav") : null, Destination);
     }
 
     public static string SafeName(string s)
@@ -328,7 +385,13 @@ static class MeetingWindows
     {
         if (meeting == null) return $"{app} meeting";
         var t = meeting.Value.title;
-        if (t.Contains("Microsoft Teams", StringComparison.OrdinalIgnoreCase)) return CaptionReader.MeetingTitle(t);
+        if (t.Contains("Microsoft Teams", StringComparison.OrdinalIgnoreCase))
+        {
+            // "(1) Calendar | Microsoft Teams" is a Teams page, not the meeting's name
+            var m = System.Text.RegularExpressions.Regex.Replace(CaptionReader.MeetingTitle(t), @"^\(\d+\)\s*", "").Trim();
+            return new[] { "", "Calendar", "Chat", "Activity", "Teams", "Calls", "Files", "Meet", "Meeting", "Microsoft Teams", "Home" }
+                .Contains(m, StringComparer.OrdinalIgnoreCase) ? $"{app} meeting" : m;
+        }
         t = System.Text.RegularExpressions.Regex.Replace(t, @"\s*[-|]\s*(Google Chrome|Microsoft\u200B? Edge|Mozilla Firefox|Brave).*$", "");
         t = t.Replace("Meet - ", "").Trim();
         return t.Length is > 0 and <= 120 ? t : $"{app} meeting";

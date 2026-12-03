@@ -14,9 +14,9 @@ static class RecordingLink
         try
         {
             var path = HttpUtility.ParseQueryString(link.Query)["path"] ?? "";
-            var root = Path.GetFullPath(AgentConfig.Load().RecordingsFolder).TrimEnd('\\') + "\\";
+            var roots = new[] { AgentConfig.Load().RecordingsFolder, MeetingRecorder.WorkRoot }.Select(r => Path.GetFullPath(r).TrimEnd('\\') + "\\");
             var full = path.Length > 0 ? Path.GetFullPath(path) : "";
-            if (!full.StartsWith(root, StringComparison.OrdinalIgnoreCase))
+            if (!roots.Any(root => full.StartsWith(root, StringComparison.OrdinalIgnoreCase)))
             {
                 MessageBox.Show("Raven only opens recordings from your Raven Recordings folder.", "Raven", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
