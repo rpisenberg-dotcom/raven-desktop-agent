@@ -117,8 +117,8 @@ sealed class ScreenContext : IDisposable
                     if (match == null && band.Length == 0)
                     {
                         // Couldn't place the header: the old way, the first lines of the page
-                        var text = ReadText(target.Value.hwnd);
-                        match = BestQboMatch(string.Join("\n", text.Split('\n').Where(l => l.Trim().Length > 0).Take(HeaderLines)));
+                        var page = ReadText(target.Value.hwnd);
+                        match = BestQboMatch(string.Join("\n", page.Split('\n').Where(l => l.Trim().Length > 0).Take(HeaderLines)));
                     }
                     LogQboHeader(band, qboCompany, match);
                     detail = match != null ? $"On screen: {match.ClientName}" : qboCompany != null ? $"QuickBooks company: {qboCompany}" : null;
