@@ -74,7 +74,7 @@ sealed class TrayApp : ApplicationContext
         Log.Cleanup();
         Log.Info($"Agent {Version} starting on {_cfg.DeviceId} from {Environment.ProcessPath}");
         _queue = new UploadQueue(Path.Combine(AgentConfig.DataFolder, "queue.json"));
-        _screen = new ScreenContext(_clients);
+        _screen = new ScreenContext(_clients) { MyName = _cfg.MyName };
         _sampler = new ActivitySampler(_cfg, _queue, _clients, _screen, new OutlookContext(_clients));
         _outlook = new OutlookReader(_cfg);
 
