@@ -12,7 +12,7 @@ namespace RavenAgent;
 /// </summary>
 sealed class ScreenContext : IDisposable
 {
-    public sealed record Result(string? Detail, ClientMatch? Match, DateTime ReadAt);
+    public sealed record Result(string? Detail, ClientMatch? Match, DateTime ReadAt, string? QboCompany = null);
 
     static readonly HashSet<string> Apps = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -105,11 +105,31 @@ sealed class ScreenContext : IDisposable
                 AutomationElement? chatRoot = null;
                 if (IsAi(target.Value.process))
                     try { chatRoot = ChatArea(AutomationElement.FromHandle(target.Value.hwnd)); } catch { }
-                var text = ReadText(target.Value.hwnd, chatRoot);
-                // QuickBooks: only the top of the page (the company name in the header) says whose books these are.
-                // Names further down are payees and customers ("Amazon Prime" in a bank feed), so they never count.
+                string? qboCompany = null;
                 if (target.Value.url?.IndexOf("qbo.intuit.com", StringComparison.OrdinalIgnoreCase) >= 0)
-                    text = string.Join("\n", text.Split('\n').Where(l => l.Trim().Length > 0).Take(HeaderLines));
+                {
+                    // QuickBooks: only the top of the page (the client switcher / company name) says whose books these
+                    // are. Names further down are payees and customers ("Amazon Prime" in a bank feed): never counted.
+                    var items = QboHeaderItems(target.Value.hwnd);
+                    var band = QboHeader.BandText(items);
+                    qboCompany = QboHeader.Company(items, new[] { "Clerical Guru", _myName });
+                    match = BestQboMatch(band) ?? (qboCompany != null ? _clients.Matcher.MatchText(qboCompany) : null);
+                    if (match == null && band.Length == 0)
+                    {
+                        // Couldn't place the header: the old way, the first lines of the page
+                        var text = ReadText(target.Value.hwnd);
+                        match = BestQboMatch(string.Join("\n", text.Split('\n').Where(l => l.Trim().Length > 0).Take(HeaderLines)));
+                    }
+                    LogQboHeader(band, qboCompany, match);
+                    detail = match != null ? $"On screen: {match.ClientName}" : qboCompany != null ? $"QuickBooks company: {qboCompany}" : null;
+                    lock (_lock)
+                    {
+                        _resultKey = target.Value.key;
+                        _result = new Result(detail, match, DateTime.UtcNow, match == null ? qboCompany : null);
+                    }
+                    continue;
+                }
+                var text = ReadText(target.Value.hwnd, chatRoot);
                 match = _clients.Matcher.MatchText(text, requireClearWinner: true);
                 detail = match != null ? $"On screen: {match.ClientName}" : null;
                 // Claude / Copilot: label the time with the chat's title so it can be assigned later, and take the
@@ -150,6 +170,79 @@ sealed class ScreenContext : IDisposable
                 _result = new Result(detail, match, DateTime.UtcNow);
             }
         }
+    }
+
+    string _myName = "Raven";
+    public string MyName { set => _myName = string.IsNullOrWhiteSpace(value) ? "Raven" : value.Trim(); }
+
+    /// <summary>A client named in the QuickBooks header. Your own firm (shown in QuickBooks Online Accountant's
+    /// header next to the client) never counts against the client.</summary>
+    ClientMatch? BestQboMatch(string band)
+    {
+        if (string.IsNullOrWhiteSpace(band)) return null;
+        var m = _clients.Matcher.MatchText(band, requireClearWinner: true);
+        if (m != null && !IsOwnFirm(m.ClientName)) return m;
+        // Take out your firm's name and try again
+        var without = System.Text.RegularExpressions.Regex.Replace(band, @"clerical\s*guru[^\n]*", "", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        m = _clients.Matcher.MatchText(without, requireClearWinner: true);
+        return m != null && !IsOwnFirm(m.ClientName) ? m : null;
+    }
+    static bool IsOwnFirm(string name) => name.Contains("Clerical Guru", StringComparison.OrdinalIgnoreCase);
+
+    readonly HashSet<string> _loggedHeaders = new();
+    /// <summary>What the QuickBooks header said, once per header, so a missed company can be looked into.</summary>
+    void LogQboHeader(string band, string? company, ClientMatch? match)
+    {
+        var lines = band.Split('\n').Where(l => l.Length > 0).Take(30).Select(l => l.Length > 60 ? l[..60] : l);
+        var key = $"{company}|{match?.ClientId}|{string.Join("|", lines.Take(12))}";
+        lock (_loggedHeaders) { if (_loggedHeaders.Count > 200) _loggedHeaders.Clear(); if (!_loggedHeaders.Add(key)) return; }
+        Log.Info($"QuickBooks header: client={match?.ClientName ?? "none"}, company={company ?? "none"}, text=[{string.Join(" | ", lines)}]");
+    }
+
+    /// <summary>Names in the top band of the QuickBooks page (top bar and the top of the left menu), with positions.
+    /// Only that part of the page is walked, so it stays fast on big registers and reports.</summary>
+    static List<QboHeader.Item> QboHeaderItems(IntPtr hwnd)
+    {
+        var items = new List<QboHeader.Item>();
+        var watch = Stopwatch.StartNew();
+        try
+        {
+            var window = AutomationElement.FromHandle(hwnd);
+            var doc = MainDocument(window);
+            if (doc == null) return items;
+            var d = doc.Current.BoundingRectangle;
+            if (d.IsEmpty) return items;
+            var walker = TreeWalker.ControlViewWalker;
+            var stack = new Stack<(AutomationElement el, int depth)>();
+            stack.Push((doc, 0));
+            int seen = 0;
+            while (stack.Count > 0 && seen < 5000 && watch.Elapsed < TimeSpan.FromMilliseconds(2500))
+            {
+                var (el, depth) = stack.Pop();
+                seen++;
+                try
+                {
+                    var c = el.Current;
+                    var r = c.BoundingRectangle;
+                    if (el != doc && !r.IsEmpty)
+                    {
+                        // Below the header band: nothing in here is the header
+                        if (r.Top - d.Top >= QboHeader.MenuBand) continue;
+                        if (r.Top - d.Top >= QboHeader.TopBand && r.Left - d.Left >= QboHeader.MenuWidth) continue;
+                        var name = (c.Name ?? "").Trim();
+                        if (name.Length > 0 && name.Length < 200 && QboHeader.InBand(r.Top, r.Left, d.Top, d.Left) && !c.IsOffscreen)
+                            items.Add(new QboHeader.Item(name, r.Top - d.Top, r.Left - d.Left));
+                    }
+                    if (depth > 40) continue;
+                    var kids = new List<AutomationElement>();
+                    for (var child = walker.GetFirstChild(el); child != null; child = walker.GetNextSibling(child)) kids.Add(child);
+                    for (var i = kids.Count - 1; i >= 0; i--) stack.Push((kids[i], depth + 1));
+                }
+                catch (ElementNotAvailableException) { }
+            }
+        }
+        catch (Exception ex) when (ex is ElementNotAvailableException or InvalidOperationException or System.Runtime.InteropServices.COMException) { }
+        return items;
     }
 
     /// <summary>Names of on-screen elements, top of the window first (company headers come early).</summary>

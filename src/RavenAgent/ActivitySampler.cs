@@ -70,7 +70,7 @@ sealed class ActivitySampler
                     var r = _screen.Get(hwnd, process, title, url);
                     if (r != null) { detail = r.Detail; match = r.Match; }
                     source = "screen";
-                    (detail, match) = QuickBooksCompany(hwnd, url, detail, match, read: r != null);
+                    (detail, match) = QuickBooksCompany(hwnd, url, detail, match, read: r != null, company: r?.QboCompany);
                 }
                 if (match == null)
                 {
@@ -100,6 +100,8 @@ sealed class ActivitySampler
         System.Text.RegularExpressions.RegexOptions.IgnoreCase);
     ClientMatch? _qboClient;
     DateTime _qboSeen;
+    string? _qboCompany;
+    DateTime _qboCompanySeen;
     bool _qboLoaded;
 
     void RememberQbo(ClientMatch? m)
@@ -112,7 +114,7 @@ sealed class ActivitySampler
         try { _cfg.Save(); } catch { }
     }
 
-    (string? detail, ClientMatch? match) QuickBooksCompany(IntPtr hwnd, string? url, string? detail, ClientMatch? match, bool read)
+    (string? detail, ClientMatch? match) QuickBooksCompany(IntPtr hwnd, string? url, string? detail, ClientMatch? match, bool read, string? company = null)
     {
         if (string.IsNullOrEmpty(url) || url.IndexOf("qbo.intuit.com", StringComparison.OrdinalIgnoreCase) < 0) return (detail, match);
         if (!_qboLoaded)
@@ -126,22 +128,36 @@ sealed class ActivitySampler
             }
         }
         // Your own practice pages (client list, switching): not inside any client's books
-        if (QboPractice.IsMatch(url)) { if (_qboClient != null) RememberQbo(null); return (null, null); }
-        // Full-screen forms hide the header: the client from the header carries over, but only for a while
+        if (QboPractice.IsMatch(url)) { if (_qboClient != null) RememberQbo(null); _qboCompany = null; return (null, null); }
+        // Full-screen forms hide the header: the client (or the company, when it isn't one of your clients yet)
+        // from the header carries over, but only for a while
         var fresh = _qboClient != null && DateTime.UtcNow - _qboSeen < TimeSpan.FromMinutes(45);
+        var freshCompany = _qboCompany != null && DateTime.UtcNow - _qboCompanySeen < TimeSpan.FromMinutes(45);
         if (QboForm.IsMatch(url))
-            return fresh ? ($"On screen: {_qboClient!.ClientName}", _qboClient) : (null, null);
+            return fresh ? ($"On screen: {_qboClient!.ClientName}", _qboClient)
+                : freshCompany ? ($"QuickBooks company: {_qboCompany}", null) : (null, null);
         if (match != null)
         {
+            _qboCompany = null;
             if (_qboClient?.ClientId != match.ClientId || DateTime.UtcNow - _qboSeen > TimeSpan.FromMinutes(5)) RememberQbo(match);
             else _qboSeen = DateTime.UtcNow;
             return (detail, match);
         }
+        if (read && company != null)
+        {
+            // The header names a company that isn't linked to a client yet: label the time with it so it can be
+            // assigned (and learned) in Clerical Guru
+            if (_qboClient != null) { Log.Info($"QuickBooks: now in {company}, not {_qboClient.ClientName}"); RememberQbo(null); }
+            _qboCompany = company;
+            _qboCompanySeen = DateTime.UtcNow;
+            return ($"QuickBooks company: {company}", null);
+        }
         // An ordinary page whose header was read and names no client you have: you've switched to books Raven
         // doesn't recognise, so the last client is forgotten (it used to carry on for 2 hours, labelling a
         // different client's work). Until the page has been read, the last client stands in briefly.
-        if (read) { if (_qboClient != null) { Log.Info($"QuickBooks: header no longer shows {_qboClient.ClientName}"); RememberQbo(null); } return (null, null); }
-        return fresh && DateTime.UtcNow - _qboSeen < TimeSpan.FromMinutes(2) ? ($"On screen: {_qboClient!.ClientName}", _qboClient) : (null, null);
+        if (read) { if (_qboClient != null) { Log.Info($"QuickBooks: header no longer shows {_qboClient.ClientName}"); RememberQbo(null); } _qboCompany = null; return (null, null); }
+        if (fresh && DateTime.UtcNow - _qboSeen < TimeSpan.FromMinutes(2)) return ($"On screen: {_qboClient!.ClientName}", _qboClient);
+        return freshCompany && DateTime.UtcNow - _qboCompanySeen < TimeSpan.FromMinutes(2) ? ($"QuickBooks company: {_qboCompany}", null) : (null, null);
     }
 
     static readonly System.Text.RegularExpressions.Regex QboIdInUrl =
